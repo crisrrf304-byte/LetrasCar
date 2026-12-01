@@ -114,6 +114,17 @@ struct ContentView: View {
                     .foregroundStyle(.secondary)
             }
 
+            Picker("Tamaño de letra", selection: $engine.textSize) {
+                Text("Chica").tag(0)
+                Text("Mediana").tag(1)
+                Text("Grande").tag(2)
+            }
+            .pickerStyle(.segmented)
+
+            Toggle("Mostrar línea siguiente", isOn: $engine.showNext)
+
+            Toggle("Colores del disco", isOn: $engine.albumColors)
+
             Stepper(value: $engine.offset, in: -5...5, step: 0.25) {
                 VStack(alignment: .leading) {
                     Text("Ajuste de sincronía")

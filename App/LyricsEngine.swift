@@ -15,6 +15,34 @@ final class LyricsEngine: ObservableObject {
     @Published private(set) var diagnostics = ""
 
     /// Adelanto/atraso manual de la letra, en segundos (positivo = la letra va antes).
+    /// Tamaño del texto en CarPlay: 0 chico, 1 mediano, 2 grande.
+    @Published var textSize: Int = UserDefaults.standard.object(forKey: "textSize") as? Int ?? 1 {
+        didSet {
+            UserDefaults.standard.set(textSize, forKey: "textSize")
+            lastPushed = nil
+            updateCurrentLine()
+        }
+    }
+
+    @Published var showNext: Bool = UserDefaults.standard.object(forKey: "showNext") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(showNext, forKey: "showNext")
+            lastPushed = nil
+            updateCurrentLine()
+        }
+    }
+
+    /// Usar los colores de la portada del disco como fondo.
+    @Published var albumColors: Bool = UserDefaults.standard.object(forKey: "albumColors") as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(albumColors, forKey: "albumColors")
+            lastPushed = nil
+            refreshPush()
+        }
+    }
+
+    private var palette: ArtworkColors.Palette?
+
     @Published var offset: Double = UserDefaults.standard.double(forKey: "lyricsOffset") {
         didSet {
             UserDefaults.standard.set(offset, forKey: "lyricsOffset")
@@ -160,6 +188,15 @@ final class LyricsEngine: ObservableObject {
         nowPlaying = np
         if np.id != lyricsTrackID {
             lyricsTrackID = np.id
+            palette = nil
+            if let artwork = np.artworkURL {
+                Task { [weak self] in
+                    let found = await ArtworkColors.palette(for: artwork)
+                    guard let self, self.lyricsTrackID == np.id else { return }
+                    self.palette = found
+                    self.refreshPush()
+                }
+            }
             await loadLyrics(for: np)
         } else if lines.isEmpty {
             push(current: emptyMessage, next: "") // refresca título / pausa
@@ -187,6 +224,16 @@ final class LyricsEngine: ObservableObject {
             push(current: emptyMessage, next: "")
         } else {
             status = "Letra sincronizada ✓"
+            updateCurrentLine()
+        }
+    }
+
+    /// Vuelve a enviar lo que corresponde mostrar (p. ej. al llegar los colores).
+    private func refreshPush() {
+        lastPushed = nil
+        if lines.isEmpty {
+            push(current: lastText.current, next: lastText.next)
+        } else {
             updateCurrentLine()
         }
     }
@@ -231,14 +278,21 @@ final class LyricsEngine: ObservableObject {
         }
     }
 
+    private var lastText = (current: "Esperando canción…", next: "")
+
     private func push(current: String, next: String) {
+        lastText = (current, next)
         let np = nowPlaying
         let state = LyricsAttributes.ContentState(
             current: current,
             next: next,
             title: np?.title ?? "LetrasCar",
             artist: np?.artist ?? "",
-            isPlaying: np?.isPlaying ?? false)
+            isPlaying: np?.isPlaying ?? false,
+            textSize: textSize,
+            showNext: showNext,
+            colors: albumColors ? palette?.hexes : nil,
+            darkText: albumColors ? palette?.darkText : nil)
         guard state != lastPushed else { return }
         lastPushed = state
 
