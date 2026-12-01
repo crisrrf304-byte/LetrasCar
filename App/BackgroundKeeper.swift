@@ -16,60 +16,83 @@ final class BackgroundKeeper: NSObject {
         return buffer
     }()
     private(set) var isRunning = false
+    /// Cuántas veces hubo que revivir el audio (para diagnóstico).
+    private(set) var restarts = 0
 
     override init() {
         super.init()
         engine.attach(player)
         engine.connect(player, to: engine.mainMixerNode, format: format)
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(handleInterruption(_:)),
-            name: AVAudioSession.interruptionNotification, object: nil)
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(handleReset),
-            name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(handleInterruption(_:)),
+                           name: AVAudioSession.interruptionNotification, object: nil)
+        center.addObserver(self, selector: #selector(handleReset),
+                           name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        // Al conectar/desconectar CarPlay, Bluetooth o cambiar la salida de audio,
+        // iOS detiene el motor de audio: hay que volver a encenderlo.
+        center.addObserver(self, selector: #selector(handleChange),
+                           name: .AVAudioEngineConfigurationChange, object: engine)
+        center.addObserver(self, selector: #selector(handleChange),
+                           name: AVAudioSession.routeChangeNotification, object: nil)
     }
 
     func start() {
         guard !isRunning else { return }
-        let session = AVAudioSession.sharedInstance()
-        do {
-            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            try session.setActive(true)
-            try engine.start()
-        } catch {
-            print("No se pudo iniciar el audio de fondo: \(error)")
-            return
-        }
-        play()
         isRunning = true
+        revive()
     }
 
     func stop() {
         guard isRunning else { return }
+        isRunning = false
         player.stop()
         engine.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        isRunning = false
     }
 
-    private func play() {
+    /// Se llama seguido desde el motor: si el audio se cayó, lo revive.
+    func ensureRunning() {
+        guard isRunning else { return }
+        if !engine.isRunning || !player.isPlaying {
+            restarts += 1
+            revive()
+        }
+    }
+
+    private func revive() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try session.setActive(true)
+            if !engine.isRunning {
+                engine.prepare()
+                try engine.start()
+            }
+        } catch {
+            print("No se pudo iniciar el audio de fondo: \(error)")
+            return
+        }
         player.stop()
         player.scheduleBuffer(silence, at: nil, options: .loops)
         player.play()
     }
 
     @objc private func handleInterruption(_ note: Notification) {
-        guard isRunning,
-              let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+        guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
               AVAudioSession.InterruptionType(rawValue: raw) == .ended else { return }
-        try? AVAudioSession.sharedInstance().setActive(true)
-        try? engine.start()
-        play()
+        DispatchQueue.main.async { self.ensureRunning() }
+    }
+
+    @objc private func handleChange() {
+        // Pequeña espera para que iOS termine de cambiar la ruta de audio.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.ensureRunning() }
     }
 
     @objc private func handleReset() {
-        guard isRunning else { return }
-        isRunning = false
-        start()
+        DispatchQueue.main.async {
+            guard self.isRunning else { return }
+            self.restarts += 1
+            self.revive()
+        }
     }
 }

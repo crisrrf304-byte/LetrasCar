@@ -13,13 +13,13 @@ struct LyricsLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: LyricsAttributes.self) { context in
             LyricsActivityView(state: context.state)
-                .activityBackgroundTint(Color.black.opacity(0.85))
-                .activitySystemActionForegroundColor(.white)
+                .activityBackgroundTint(Theme(state: context.state).baseColor)
+                .activitySystemActionForegroundColor(Theme(state: context.state).text)
         } dynamicIsland: { context in
             DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
                     Image(systemName: "music.note")
-                        .foregroundStyle(.green)
+                        .foregroundStyle(Theme(state: context.state).accent)
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     Text(context.state.title)
@@ -32,6 +32,7 @@ struct LyricsLiveActivity: Widget {
                         Text(context.state.current)
                             .font(.headline)
                             .lineLimit(2)
+                            .minimumScaleFactor(0.6)
                         if !context.state.next.isEmpty {
                             Text(context.state.next)
                                 .font(.subheadline)
@@ -43,7 +44,7 @@ struct LyricsLiveActivity: Widget {
                 }
             } compactLeading: {
                 Image(systemName: "music.note")
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Theme(state: context.state).accent)
             } compactTrailing: {
                 Text(context.state.current)
                     .font(.caption2)
@@ -51,7 +52,7 @@ struct LyricsLiveActivity: Widget {
                     .frame(maxWidth: 90)
             } minimal: {
                 Image(systemName: "music.note")
-                    .foregroundStyle(.green)
+                    .foregroundStyle(Theme(state: context.state).accent)
             }
         }
         // .small es el tamaño que usan CarPlay y el Apple Watch.
@@ -59,31 +60,97 @@ struct LyricsLiveActivity: Widget {
     }
 }
 
+// MARK: - Colores
+
+extension Color {
+    init?(hex: String) {
+        guard hex.count == 6, let value = UInt32(hex, radix: 16) else { return nil }
+        self.init(red: Double((value >> 16) & 0xFF) / 255,
+                  green: Double((value >> 8) & 0xFF) / 255,
+                  blue: Double(value & 0xFF) / 255)
+    }
+}
+
+/// Decide fondo y colores de texto según la portada del disco.
+struct Theme {
+    let colors: [Color]
+    let darkText: Bool
+
+    init(state: LyricsAttributes.ContentState) {
+        let parsed = (state.colors ?? []).compactMap(Color.init(hex:))
+        if parsed.count >= 2 {
+            colors = parsed
+            darkText = state.darkText ?? false
+        } else {
+            colors = [Color(red: 0.08, green: 0.08, blue: 0.09), .black]
+            darkText = false
+        }
+    }
+
+    var baseColor: Color { colors.last ?? .black }
+    var text: Color { darkText ? Color(red: 0.08, green: 0.06, blue: 0.1) : .white }
+    var secondaryText: Color { text.opacity(darkText ? 0.6 : 0.62) }
+    var accent: Color { colors.first ?? .green }
+
+    var background: some View {
+        ZStack {
+            LinearGradient(colors: colors, startPoint: .topLeading, endPoint: .bottomTrailing)
+            // Velo suave para que el texto siempre se lea bien.
+            (darkText ? Color.white.opacity(0.12) : Color.black.opacity(0.28))
+        }
+    }
+}
+
+// MARK: - Vistas
+
 struct LyricsActivityView: View {
     let state: LyricsAttributes.ContentState
     @Environment(\.activityFamily) private var family
 
+    private var theme: Theme { Theme(state: state) }
+
     var body: some View {
-        if family == .small {
-            smallView
-        } else {
-            mediumView
+        Group {
+            if family == .small {
+                smallView
+            } else {
+                mediumView
+            }
+        }
+        .background(theme.background)
+    }
+
+    private var baseSize: CGFloat {
+        switch state.textSize ?? 1 {
+        case 0: return 17
+        case 2: return 26
+        default: return 21
         }
     }
 
-    /// Vista compacta (CarPlay): solo la línea actual, grande y legible.
+    /// Si la línea es larga, se oculta la siguiente para darle todo el espacio.
+    private var nextVisible: Bool {
+        (state.showNext ?? true) && !state.next.isEmpty && state.current.count <= 40
+    }
+
+    /// Vista compacta (CarPlay): la línea actual se achica sola hasta caber completa.
     private var smallView: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(state.current)
-                .font(.system(size: 22, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
-                .lineLimit(3)
-                .minimumScaleFactor(0.6)
-            if !state.next.isEmpty {
+                .font(.system(size: baseSize, weight: .bold, design: .rounded))
+                .foregroundStyle(theme.text)
+                .lineLimit(nextVisible ? 3 : 5)
+                .minimumScaleFactor(0.4)
+                .id(state.current)
+                .transition(.push(from: .bottom))
+            if nextVisible {
                 Text(state.next)
-                    .font(.system(size: 14, weight: .medium, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .font(.system(size: baseSize * 0.62, weight: .medium, design: .rounded))
+                    .foregroundStyle(theme.secondaryText)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .id("next-" + state.next)
+                    .transition(.opacity)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
@@ -95,23 +162,24 @@ struct LyricsActivityView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: state.isPlaying ? "music.note" : "pause.fill")
-                    .foregroundStyle(.green)
                 Text(state.artist.isEmpty ? state.title : "\(state.title) · \(state.artist)")
                     .lineLimit(1)
             }
             .font(.caption)
-            .foregroundStyle(.white.opacity(0.7))
+            .foregroundStyle(theme.secondaryText)
 
             Text(state.current)
                 .font(.system(size: 20, weight: .bold, design: .rounded))
-                .foregroundStyle(.white)
+                .foregroundStyle(theme.text)
                 .lineLimit(2)
-                .minimumScaleFactor(0.7)
+                .minimumScaleFactor(0.6)
+                .id(state.current)
+                .transition(.push(from: .bottom))
 
             if !state.next.isEmpty {
                 Text(state.next)
                     .font(.system(size: 15, weight: .medium, design: .rounded))
-                    .foregroundStyle(.white.opacity(0.5))
+                    .foregroundStyle(theme.secondaryText)
                     .lineLimit(1)
             }
         }

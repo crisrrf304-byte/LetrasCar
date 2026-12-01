@@ -108,6 +108,12 @@ struct ContentView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
 
+            if engine.isRunning && !engine.diagnostics.isEmpty {
+                Text(engine.diagnostics)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+
             Stepper(value: $engine.offset, in: -5...5, step: 0.25) {
                 VStack(alignment: .leading) {
                     Text("Ajuste de sincronía")

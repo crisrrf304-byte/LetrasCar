@@ -11,6 +11,8 @@ final class LyricsEngine: ObservableObject {
     @Published private(set) var currentIndex: Int?
     @Published private(set) var status = "Detenido"
     @Published private(set) var isRunning = false
+    /// Datos para saber por qué se pega la letra.
+    @Published private(set) var diagnostics = ""
 
     /// Adelanto/atraso manual de la letra, en segundos (positivo = la letra va antes).
     @Published var offset: Double = UserDefaults.standard.double(forKey: "lyricsOffset") {
@@ -27,6 +29,16 @@ final class LyricsEngine: ObservableObject {
     private var lastPushed: LyricsAttributes.ContentState?
     private var lyricsTrackID: String?
 
+    // Diagnóstico
+    private var pauses = 0
+    private var lastPause: (seconds: Int, at: Date)?
+    private var updatesSent = 0
+    private var lastUpdateAt: Date?
+
+    // Envío ordenado de actualizaciones a la Actividad en vivo
+    private var pendingState: LyricsAttributes.ContentState?
+    private var isUpdating = false
+
     private let pollInterval: Double = 4
 
     // MARK: Control
@@ -39,6 +51,9 @@ final class LyricsEngine: ObservableObject {
         }
         isRunning = true
         status = "Conectando con Spotify…"
+        pauses = 0
+        lastPause = nil
+        updatesSent = 0
         keeper.start()
         startActivity()
         pollTask = Task { [weak self] in await self?.pollLoop() }
@@ -93,10 +108,44 @@ final class LyricsEngine: ObservableObject {
     }
 
     private func tickLoop() async {
+        var lastTick = Date()
+        var lastCheck = Date()
         while !Task.isCancelled {
+            let now = Date()
+            // Si entre dos vueltas pasaron más de 2 s, iOS tuvo la app pausada.
+            let gap = now.timeIntervalSince(lastTick)
+            if gap > 2 {
+                pauses += 1
+                lastPause = (Int(gap.rounded()), now)
+                keeper.ensureRunning()
+            }
+            lastTick = now
+            if now.timeIntervalSince(lastCheck) > 2 {
+                keeper.ensureRunning()
+                lastCheck = now
+                refreshDiagnostics()
+            }
             updateCurrentLine()
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
+    }
+
+    private func refreshDiagnostics() {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "HH:mm:ss"
+        var parts: [String] = []
+        if let lastPause {
+            parts.append("Pausas de iOS: \(pauses) (última \(lastPause.seconds) s a las \(formatter.string(from: lastPause.at)))")
+        } else {
+            parts.append("Pausas de iOS: 0")
+        }
+        parts.append("Audio revivido: \(keeper.restarts)")
+        var updates = "Actualizaciones enviadas: \(updatesSent)"
+        if let lastUpdateAt {
+            updates += " (última hace \(Int(Date().timeIntervalSince(lastUpdateAt))) s)"
+        }
+        parts.append(updates)
+        diagnostics = parts.joined(separator: "\n")
     }
 
     // MARK: Lógica
@@ -199,8 +248,22 @@ final class LyricsEngine: ObservableObject {
             status = "La Actividad en vivo se cerró: abre la app y pulsa Detener e Iniciar"
             return
         }
+        pendingState = state
+        sendPending(to: activity)
+    }
+
+    /// Envía las actualizaciones de a una, siempre la más reciente,
+    /// para que no lleguen desordenadas ni se acumulen.
+    private func sendPending(to activity: Activity<LyricsAttributes>) {
+        guard !isUpdating, let state = pendingState else { return }
+        pendingState = nil
+        isUpdating = true
         Task {
-            await activity.update(ActivityContent(state: state, staleDate: nil))
+            await activity.update(ActivityContent(state: state, staleDate: nil, relevanceScore: 100))
+            self.isUpdating = false
+            self.updatesSent += 1
+            self.lastUpdateAt = Date()
+            self.sendPending(to: activity)
         }
     }
 }

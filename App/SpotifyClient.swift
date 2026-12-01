@@ -9,6 +9,7 @@ struct NowPlaying: Equatable {
     let progressMs: Int
     let isPlaying: Bool
     let fetchedAt: Date
+    let artworkURL: String?
 }
 
 enum SpotifyError: LocalizedError {
@@ -39,7 +40,21 @@ enum SpotifyClient {
             let album: Album?
         }
         struct Artist: Decodable { let name: String }
-        struct Album: Decodable { let name: String }
+        struct Album: Decodable {
+            let name: String
+            let images: [AlbumImage]?
+        }
+        struct AlbumImage: Decodable {
+            let url: String
+            let width: Int?
+        }
+    }
+
+    /// La portada más chica que siga teniendo al menos 64 px (basta para sacar colores).
+    private static func smallestArtwork(_ images: [Response.AlbumImage]?) -> String? {
+        guard let images, !images.isEmpty else { return nil }
+        let sorted = images.sorted { ($0.width ?? 0) < ($1.width ?? 0) }
+        return (sorted.first { ($0.width ?? 0) >= 64 } ?? sorted.last)?.url
     }
 
     static func currentlyPlaying(retry: Bool = true) async throws -> NowPlaying? {
@@ -82,7 +97,8 @@ enum SpotifyClient {
             durationMs: item.duration_ms,
             progressMs: decoded.progress_ms ?? 0,
             isPlaying: decoded.is_playing,
-            fetchedAt: midpoint
+            fetchedAt: midpoint,
+            artworkURL: smallestArtwork(item.album?.images)
         )
     }
 }

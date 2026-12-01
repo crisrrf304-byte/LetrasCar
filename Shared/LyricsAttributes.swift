@@ -9,6 +9,12 @@ struct LyricsAttributes: ActivityAttributes {
         var title: String
         var artist: String
         var isPlaying: Bool
+        /// 0 = chico, 1 = mediano, 2 = grande
+        var textSize: Int? = nil
+        var showNext: Bool? = nil
+        /// Colores de la portada en hexadecimal ("E8386B"); nil = fondo negro.
+        var colors: [String]? = nil
+        var darkText: Bool? = nil
     }
 
     var appName: String
