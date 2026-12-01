@@ -66,8 +66,19 @@ final class LyricsEngine: ObservableObject {
     // Envío ordenado de actualizaciones a la Actividad en vivo
     private var pendingState: LyricsAttributes.ContentState?
     private var isUpdating = false
+    private var updateStartedAt = Date.distantPast
+    private var updateGeneration = 0
+    private var stuckUpdates = 0
 
-    private let pollInterval: Double = 4
+    // Letras: búsqueda en paralelo y memoria de las ya encontradas
+    private var lyricsTask: Task<Void, Never>?
+    private var isLoadingLyrics = false
+    private var lyricsCache: [String: LyricsResult?] = [:]
+    private var prefetchedNextID: String?
+    private var prefetchCheckedFor: String?
+    private var prefetchLateDone = false
+
+    private let pollInterval: Double = 3
 
     // MARK: Control
 
@@ -93,6 +104,12 @@ final class LyricsEngine: ObservableObject {
         tickTask?.cancel()
         pollTask = nil
         tickTask = nil
+        lyricsTask?.cancel()
+        lyricsTask = nil
+        isLoadingLyrics = false
+        lyricsTrackID = nil
+        pendingState = nil
+        isUpdating = false
         keeper.stop()
         isRunning = false
         status = "Detenido"
@@ -122,7 +139,16 @@ final class LyricsEngine: ObservableObject {
             var wait = pollInterval
             do {
                 let np = try await SpotifyClient.currentlyPlaying()
-                await handle(np)
+                handle(np)
+                // Si la canción está por terminar, preguntar justo después del final
+                // para que el cambio a la siguiente se note al tiro.
+                if let np, np.isPlaying {
+                    let remaining = Double(np.durationMs - np.progressMs) / 1000
+                        - Date().timeIntervalSince(np.fetchedAt)
+                    if remaining > 0, remaining < wait {
+                        wait = remaining + 0.4
+                    }
+                }
             } catch SpotifyError.rateLimited(let seconds) {
                 wait = Double(max(seconds, 5))
                 status = "Spotify pidió una pausa (\(seconds) s)"
@@ -154,6 +180,12 @@ final class LyricsEngine: ObservableObject {
                 refreshDiagnostics()
             }
             updateCurrentLine()
+            if isUpdating, now.timeIntervalSince(updateStartedAt) > 2.5, let activity {
+                // iOS no respondió la última actualización: no esperar más.
+                stuckUpdates += 1
+                isUpdating = false
+                sendPending(to: activity)
+            }
             try? await Task.sleep(nanoseconds: 200_000_000)
         }
     }
@@ -173,12 +205,15 @@ final class LyricsEngine: ObservableObject {
             updates += " (última hace \(Int(Date().timeIntervalSince(lastUpdateAt))) s)"
         }
         parts.append(updates)
+        if stuckUpdates > 0 {
+            parts.append("Envíos trabados recuperados: \(stuckUpdates)")
+        }
         diagnostics = parts.joined(separator: "\n")
     }
 
     // MARK: Lógica
 
-    private func handle(_ np: NowPlaying?) async {
+    private func handle(_ np: NowPlaying?) {
         guard let np else {
             nowPlaying = nil
             status = "Nada sonando en Spotify"
@@ -197,9 +232,35 @@ final class LyricsEngine: ObservableObject {
                     self.refreshPush()
                 }
             }
-            await loadLyrics(for: np)
-        } else if lines.isEmpty {
+            lyricsTask?.cancel()
+            lyricsTask = Task { [weak self] in await self?.loadLyrics(for: np) }
+        } else if lines.isEmpty, !isLoadingLyrics {
             push(current: emptyMessage, next: "") // refresca título / pausa
+        }
+        // Mirar la cola solo al empezar la canción y cuando faltan ~20 s,
+        // para no gastar el límite de consultas de Spotify.
+        let remaining = Double(np.durationMs - np.progressMs) / 1000
+        if prefetchCheckedFor != np.id {
+            prefetchCheckedFor = np.id
+            prefetchLateDone = false
+            prefetchNext()
+        } else if remaining < 20, !prefetchLateDone {
+            prefetchLateDone = true
+            prefetchNext()
+        }
+    }
+
+    /// Pide a Spotify cuál es la próxima canción y deja su letra lista de antemano.
+    private func prefetchNext() {
+        Task { [weak self] in
+            guard let self,
+                  let next = try? await SpotifyClient.nextInQueue(),
+                  self.lyricsCache[next.id] == nil else { return }
+            self.prefetchedNextID = next.id
+            let result = await LRCLib.fetch(
+                title: next.title, artist: next.artist, album: next.album,
+                durationSec: Double(next.durationMs) / 1000)
+            self.lyricsCache[next.id] = .some(result)
         }
     }
 
@@ -207,14 +268,26 @@ final class LyricsEngine: ObservableObject {
         lines = []
         plainLyrics = nil
         currentIndex = nil
-        status = "Buscando letra…"
-        push(current: "Buscando letra…", next: "")
 
-        let result = await LRCLib.fetch(
-            title: np.title, artist: np.artist, album: np.album,
-            durationSec: Double(np.durationMs) / 1000)
+        let result: LyricsResult?
+        if let cached = lyricsCache[np.id] {
+            isLoadingLyrics = false
+            result = cached // ya estaba lista: cambio instantáneo
+        } else {
+            isLoadingLyrics = true
+            status = "Buscando letra…"
+            push(current: "Buscando letra…", next: "")
+            let fetched = await LRCLib.fetch(
+                title: np.title, artist: np.artist, album: np.album,
+                durationSec: Double(np.durationMs) / 1000)
+            guard !Task.isCancelled, lyricsTrackID == np.id else { return } // ya cambió la canción
+            isLoadingLyrics = false
+            result = fetched
+            lyricsCache[np.id] = .some(fetched)
+        }
 
-        guard lyricsTrackID == np.id else { return } // ya cambió la canción
+        guard lyricsTrackID == np.id else { return }
+        if lyricsCache.count > 40 { lyricsCache.removeAll() }
         lines = result?.synced ?? []
         plainLyrics = result?.plain
         lastPushed = nil
@@ -312,11 +385,16 @@ final class LyricsEngine: ObservableObject {
         guard !isUpdating, let state = pendingState else { return }
         pendingState = nil
         isUpdating = true
+        updateStartedAt = Date()
+        updateGeneration += 1
+        let generation = updateGeneration
         Task {
             await activity.update(ActivityContent(state: state, staleDate: nil, relevanceScore: 100))
-            self.isUpdating = false
             self.updatesSent += 1
             self.lastUpdateAt = Date()
+            // Si el vigilante ya dio esta por trabada, no tocar el estado nuevo.
+            guard generation == self.updateGeneration else { return }
+            self.isUpdating = false
             self.sendPending(to: activity)
         }
     }

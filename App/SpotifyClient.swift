@@ -57,6 +57,33 @@ enum SpotifyClient {
         return (sorted.first { ($0.width ?? 0) >= 64 } ?? sorted.last)?.url
     }
 
+    private struct QueueResponse: Decodable {
+        let queue: [Response.Item]?
+    }
+
+    /// La próxima canción en la cola de Spotify (si la API la entrega).
+    static func nextInQueue() async throws -> NowPlaying? {
+        let token = try await SpotifyAuth.shared.validAccessToken()
+        var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/queue")!)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 8
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200,
+              let item = try JSONDecoder().decode(QueueResponse.self, from: data).queue?.first
+        else { return nil }
+        let artist = item.artists?.map(\.name).first ?? ""
+        return NowPlaying(
+            id: item.id ?? "\(item.name)|\(artist)",
+            title: item.name,
+            artist: artist,
+            album: item.album?.name ?? "",
+            durationMs: item.duration_ms,
+            progressMs: 0,
+            isPlaying: false,
+            fetchedAt: Date(),
+            artworkURL: smallestArtwork(item.album?.images))
+    }
+
     static func currentlyPlaying(retry: Bool = true) async throws -> NowPlaying? {
         let token = try await SpotifyAuth.shared.validAccessToken()
         var request = URLRequest(url: URL(string: "https://api.spotify.com/v1/me/player/currently-playing")!)
