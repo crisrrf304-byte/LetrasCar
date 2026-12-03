@@ -23,7 +23,10 @@ targets:
         CFBundleDisplayName: LetrasCar
         UILaunchScreen: {}
         NSSupportsLiveActivities: true
-        UIBackgroundModes: [audio]
+        NSSupportsLiveActivitiesFrequentUpdates: true
+        UIBackgroundModes: [audio, location]
+        NSLocationWhenInUseUsageDescription: "LetrasCar usa tu ubicación aproximada solo para seguir mostrando la letra en CarPlay con el teléfono bloqueado. No se guarda ni se envía a ningún lado."
+        NSLocationAlwaysAndWhenInUseUsageDescription: "LetrasCar usa tu ubicación aproximada solo para seguir mostrando la letra en CarPlay con el teléfono bloqueado. No se guarda ni se envía a ningún lado."
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         CFBundleURLTypes:
           - CFBundleURLName: letrascar
