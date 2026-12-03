@@ -1,5 +1,6 @@
 import ActivityKit
 import Foundation
+import UIKit
 
 /// Coordina todo: consulta Spotify, baja la letra, calcula la línea actual
 /// y la envía a la Actividad en vivo (Pantalla bloqueada, Dynamic Island y CarPlay).
@@ -51,6 +52,7 @@ final class LyricsEngine: ObservableObject {
     }
 
     private let keeper = BackgroundKeeper()
+    private let location = LocationKeeper()
     private var pollTask: Task<Void, Never>?
     private var tickTask: Task<Void, Never>?
     private var activity: Activity<LyricsAttributes>?
@@ -69,6 +71,7 @@ final class LyricsEngine: ObservableObject {
     private var updateStartedAt = Date.distantPast
     private var updateGeneration = 0
     private var stuckUpdates = 0
+    private var waitingToSend = false
 
     // Letras: búsqueda en paralelo y memoria de las ya encontradas
     private var lyricsTask: Task<Void, Never>?
@@ -94,6 +97,10 @@ final class LyricsEngine: ObservableObject {
         lastPause = nil
         updatesSent = 0
         keeper.start()
+        location.start()
+        // iOS solo muestra la letra al día con la app en pantalla:
+        // mientras esté iniciada, el teléfono no se bloquea solo.
+        UIApplication.shared.isIdleTimerDisabled = true
         startActivity()
         pollTask = Task { [weak self] in await self?.pollLoop() }
         tickTask = Task { [weak self] in await self?.tickLoop() }
@@ -111,6 +118,8 @@ final class LyricsEngine: ObservableObject {
         pendingState = nil
         isUpdating = false
         keeper.stop()
+        location.stop()
+        UIApplication.shared.isIdleTimerDisabled = false
         isRunning = false
         status = "Detenido"
         activity = nil
@@ -200,6 +209,7 @@ final class LyricsEngine: ObservableObject {
             parts.append("Pausas de iOS: 0")
         }
         parts.append("Audio revivido: \(keeper.restarts)")
+        parts.append(location.authorizationText)
         var updates = "Actualizaciones enviadas: \(updatesSent)"
         if let lastUpdateAt {
             updates += " (última hace \(Int(Date().timeIntervalSince(lastUpdateAt))) s)"
@@ -382,7 +392,24 @@ final class LyricsEngine: ObservableObject {
     /// Envía las actualizaciones de a una, siempre la más reciente,
     /// para que no lleguen desordenadas ni se acumulen.
     private func sendPending(to activity: Activity<LyricsAttributes>) {
-        guard !isUpdating, let state = pendingState else { return }
+        guard !isUpdating, pendingState != nil else { return }
+        // En segundo plano, iOS frena las actualizaciones muy seguidas:
+        // se deja al menos 2 s entre una y otra (siempre se envía la más reciente).
+        if UIApplication.shared.applicationState != .active, let last = lastUpdateAt {
+            let wait = 2.0 - Date().timeIntervalSince(last)
+            if wait > 0 {
+                guard !waitingToSend else { return }
+                waitingToSend = true
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+                    guard let self else { return }
+                    self.waitingToSend = false
+                    if let current = self.activity { self.sendPending(to: current) }
+                }
+                return
+            }
+        }
+        guard let state = pendingState else { return }
         pendingState = nil
         isUpdating = true
         updateStartedAt = Date()
